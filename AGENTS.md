@@ -44,7 +44,7 @@ The projected result graph may contain additional walks formed by recombining ed
 
 - If no START filter is supplied, all original vertices are eligible starts. If START filters are supplied but their intersection is empty, return an empty graph; never fall back to a default.
 - If no SINK filter is supplied, all original vertices are eligible ends. If SINK filters are supplied but their intersection is empty, return an empty graph.
-- SINK filters constrain the final vertex to a database resource (`kind` is `rds` or `sql`), optionally with further node predicates. Do not infer database sinks solely from zero out-degree; a leaf service is not necessarily a database sink. Treat the sink condition as an endpoint predicate rather than traversal history. A nonterminal vertex matching the sink predicate may be an endpoint; do not silently remove outgoing edges.
+- SINK filters constrain the final vertex using their supplied predicates. Following the user's extensibility clarification, do not hardcode allowed kinds in `FilterResolver`: the assignment's database example is expressed by a predicate matching `kind` in `rds`/`sql`. Additional kinds or conditions on other properties must work without resolver changes. Do not infer endpoint eligibility solely from zero out-degree. Treat the sink condition as an endpoint predicate rather than traversal history. A nonterminal vertex matching the sink predicate may be an endpoint; do not silently remove outgoing edges.
 - A CONTAINS filter matching no vertices implies an empty result.
 - No valid accepting states implies an empty result (`200 OK`, empty nodes and edges).
 - Allow zero-edge walks (a single vertex), when that vertex satisfies all constraints. This also means an unfiltered query can return the entire graph, including isolated vertices.
@@ -298,7 +298,7 @@ Example request:
 }
 ```
 
-Support the conditions required by the assignment. A small predicate registry (e.g. `eq`, `in`, `non_empty`) is sufficient; default `eq` if omitted, and reject invalid operators/value shapes with validation errors. Missing node properties do not match these predicates. `non_empty` for vulnerabilities means a nonempty vulnerability list. For SINK, combine the predicate with the database-kind restriction. Do not use `eval` or execute user-supplied code. Adding a field predicate should not require changing `QueryEngine`.
+Support the conditions required by the assignment. A small predicate registry (e.g. `eq`, `in`, `non_empty`) is sufficient; default `eq` if omitted, and reject invalid operators/value shapes with validation errors. Missing node properties do not match these predicates. `non_empty` for vulnerabilities means a nonempty vulnerability list. SINK determines endpoint position only; kind restrictions must come from the requested field/operator/value and its predicate, with no implicit database-only restriction. Do not use `eval` or execute user-supplied code. Adding a field predicate should not require changing `QueryEngine`.
 
 Response shape should be renderable as JSON, preferably compatible with the input format:
 

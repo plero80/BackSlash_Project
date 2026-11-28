@@ -1,9 +1,9 @@
 # Backslash backend
 
 Python 3.13 project managed with uv. The API stage provides request validation,
-response schemas, and `POST /graphs/query`. Domain graph models, a JSON graph
-loader, and an in-memory graph repository are available. Filter execution and
-the application facade are pending. Until a facade is connected, valid queries return
+response schemas, and `POST /graphs/query`. Domain graph and filter models, query
+planning, a JSON graph loader, and an in-memory graph repository are available.
+Route traversal and the application facade are pending. Until a facade is connected, valid queries return
 `503 Service Unavailable`.
 
 ## Run
@@ -47,9 +47,13 @@ set of node properties. Unknown request keys are rejected to catch typos.
 | `non_empty` | Omit `value`, including `null`; tests for a nonempty collection |
 
 `filters` defaults to an empty list. Categories are `start`, `sink`, and
-`contains`. The application stage will combine filters using AND on the same
-walk, restrict sinks to `rds`/`sql`, and treat missing properties as nonmatches.
-For vulnerabilities, `non_empty` means a nonempty vulnerability list.
+`contains`. Filters must combine using AND on the same walk. Query planning
+combines endpoint predicates; the requested predicates define which kinds or
+other properties qualify as endpoints. The `rds`/`sql` condition above is an
+example, and additional kinds can be supplied in its `value` array. The future
+engine will enforce all CONTAINS conditions along the walk. API predicate
+conversion is pending and must treat missing properties as nonmatches. For
+vulnerabilities, `non_empty` means a nonempty vulnerability list.
 
 A successful response has this shape (illustrative data):
 
@@ -101,6 +105,87 @@ requires existing node IDs and existing edges whose endpoints are selected.
 It includes exactly the requested edges, even when other edges connect the
 selected nodes; requesting nodes with no edges preserves isolated vertices.
 There is no traversal or filter state on these models.
+
+## Domain filters
+
+`backslash_backend.domain` also exports `FilterType` and `Filter`.
+`FilterType` has three string values: `START` (`"start"`), `SINK` (`"sink"`), and
+`CONTAINS` (`"contains"`). A `Filter` pairs one of these categories with a callable
+that accepts a `Node` and returns a boolean:
+
+```python
+from backslash_backend.domain import Filter, FilterType, Node
+
+public_start = Filter(
+    type=FilterType.START,
+    predicate=lambda node: node.properties.get("publicExposed") is True,
+)
+assert public_start.matches(Node("gateway", {"publicExposed": True}))
+assert not public_start.matches(Node("internal"))
+```
+
+`Filter` is frozen, so its category and predicate cannot be reassigned. Predicates
+should inspect nodes without modifying them. `matches` evaluates the predicate
+for the given node and propagates any error it raises.
+
+The category describes where the condition applies along a route. The resolver
+uses it to build the query plan. Translating API requests into predicates and
+executing walks remain part of the future application stage.
+
+## Filter resolver and query plan
+
+For an existing graph and list of domain filters:
+
+```python
+from backslash_backend.services.filter_resolver import FilterResolver
+
+resolver = FilterResolver(filters, graph)
+plan = resolver.resolve()
+```
+
+`resolve()` calls `build_start_set()`, `build_sink_set()`, and
+`build_contains_masks()` and returns a `QueryPlan` containing:
+
+- `start_nodes`: IDs matching all START predicates.
+- `end_nodes`: IDs matching all SINK predicates.
+- `node_masks`: a mask for each node describing which CONTAINS predicates it matches.
+- `full_mask`: the mask with every required CONTAINS bit set.
+
+If a START or SINK category is absent, every node is eligible for that position.
+If its supplied predicates have no common matches, the corresponding set stays
+empty. SINK predicates fully determine endpoint eligibility; the resolver has no
+hardcoded kinds or properties. Nodes with outgoing edges can be eligible ends;
+node degree is not used to identify sinks. For example, a predicate can select
+`rds`/`sql` databases, include `sqs` queues, or match another property entirely.
+Each CONTAINS filter receives one bit in input order,
+including filters matching no nodes. With no CONTAINS filters, all masks are zero.
+
+Every call creates new sets and a new mask dictionary. These belong to the query
+plan and do not modify the cached graph or node properties. The future facade
+will pass the graph and plan to the query engine for traversal.
+
+## State graph
+
+`backslash_backend.domain` exports `State` and `StateGraph` for the future query
+engine. A `State` is `(node_id, accumulated_mask)`: the mask records CONTAINS
+conditions satisfied along the walk so far. For example, `("service-a", 0)` and
+`("service-a", 1)` are different states even though they refer to the same node.
+
+Each query creates its own `StateGraph` with three initially empty collections:
+
+- `visited`: states already discovered by forward traversal.
+- `reverse_adj`: each destination state mapped to its predecessor states.
+- `accepting`: states the engine has checked against the endpoint set and full mask.
+
+`add_transition(source, target)` stores the forward transition as
+`reverse_adj[target].add(source)`. It retains every predecessor, even if the
+target is already visited, and deduplicates repeated transitions. It leaves
+visited and accepting membership to the engine. Isolated accepting states are
+valid even when they have no reverse transitions.
+
+The container does not perform DFS, evaluate filters, or modify the original
+graph. Reverse traversal will use its predecessor mapping to recover the
+original nodes and directed edges participating in valid walks.
 
 ## Graph loader
 
@@ -198,6 +283,15 @@ graph algorithms, which have not been implemented. The HTTP tests use
 
 Graph model tests cover direction, cycles, isolated vertices, metadata
 preservation, duplicate handling, invalid references, and exact subgraph selection.
+
+Domain filter tests cover node predicates for the three categories, custom node
+properties, and propagation of predicate errors.
+
+Resolver tests cover endpoint intersections and defaults, extensible sink predicates,
+CONTAINS masks, empty graphs, and isolation between query plans.
+
+State graph tests cover distinct masks on the same node, converging transitions,
+cycles, self-loops, isolated accepting states, and isolation between queries.
 
 Repository tests cover loading on demand, repeated and concurrent lookups,
 independent caches, configuration isolation, name validation, and failed-load retries.
