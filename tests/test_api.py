@@ -1,28 +1,31 @@
 from copy import deepcopy
 from dataclasses import dataclass, field
+import json
 
 from fastapi.testclient import TestClient
 import pytest
 
 from backslash_backend.api.dependencies import GraphNotFoundError
-from backslash_backend.api.schemas import FilterRequest, GraphResponse
-from backslash_backend.main import create_app
+from backslash_backend.domain import Edge, Filter, FilterType, Graph, Node
+from backslash_backend.infrastructure import GraphLoader, GraphRepository
+from backslash_backend.main import app, create_app
+from backslash_backend.services import GraphQueryFacade, QueryEngine
 
 
 @dataclass
 class FakeFacade:
-    result: GraphResponse = field(default_factory=lambda: GraphResponse(nodes=[], edges=[]))
+    result: Graph = field(default_factory=Graph)
     error: Exception | None = None
-    calls: list[tuple[str, list[FilterRequest]]] = field(default_factory=list)
+    calls: list[tuple[str, list[Filter]]] = field(default_factory=list)
 
-    def execute(self, graph_name: str, filters: list[FilterRequest]) -> GraphResponse:
+    def execute(self, graph_name: str, filters: list[Filter]) -> Graph:
         self.calls.append((graph_name, filters))
         if self.error is not None:
             raise self.error
         return self.result
 
 
-def test_query_delegates_validated_filters_and_preserves_graph_metadata():
+def test_query_delegates_domain_filters_and_preserves_graph_metadata():
     graph = {
         "nodes": [
             {
@@ -42,7 +45,10 @@ def test_query_delegates_validated_filters_and_preserves_graph_metadata():
         {"type": "sink", "field": "kind", "operator": "in", "value": ["rds", "sql"]},
         {"type": "contains", "field": "vulnerabilities", "operator": "non_empty"},
     ]
-    facade = FakeFacade(result=GraphResponse.model_validate(graph))
+    facade = FakeFacade(result=Graph(
+        [Node(record["name"], record) for record in graph["nodes"]],
+        [Edge("service-a", "db", {"metadata": {"protocol": "sql"}})],
+    ))
 
     with TestClient(create_app(facade)) as client:
         response = client.post("/graphs/query", json={"graph_name": "train-ticket-be", "filters": filters})
@@ -53,10 +59,12 @@ def test_query_delegates_validated_filters_and_preserves_graph_metadata():
     assert len(facade.calls) == 1
     graph_name, received = facade.calls[0]
     assert graph_name == "train-ticket-be"
-    assert all(isinstance(item, FilterRequest) for item in received)
-    assert [item.model_dump(exclude_unset=True) for item in received] == filters
-    assert received[0].operator == "eq"
-    assert received[0].value is True
+    assert all(isinstance(item, Filter) for item in received)
+    assert [item.type for item in received] == [FilterType.START, FilterType.SINK, FilterType.CONTAINS]
+    assert received[0].matches(facade.result.get_node("service-a")) is True
+    assert received[1].matches(facade.result.get_node("db")) is True
+    assert received[2].matches(facade.result.get_node("service-a")) is True
+    assert all(item.matches(facade.result.get_node("placeholder")) is False for item in received)
 
 
 def test_omitted_filters_and_empty_results():
@@ -70,7 +78,7 @@ def test_omitted_filters_and_empty_results():
 
 
 @pytest.mark.parametrize("operator,value", [("eq", None), ("in", []), ("eq", {"custom": [True, 1]})])
-def test_valid_operator_values_are_forwarded_without_coercion(operator, value):
+def test_valid_operator_values_are_converted_to_domain_predicates(operator, value):
     facade = FakeFacade()
     with TestClient(create_app(facade)) as client:
         response = client.post(
@@ -83,9 +91,9 @@ def test_valid_operator_values_are_forwarded_without_coercion(operator, value):
 
     assert response.status_code == 200
     received = facade.calls[0][1][0]
-    assert received.operator == operator
-    assert received.value == value
-    assert "value" in received.model_fields_set
+    assert received.type == FilterType.CONTAINS
+    assert received.matches(Node("candidate", {"custom": value})) is (operator == "eq")
+    assert received.matches(Node("missing-property")) is False
 
 
 @pytest.mark.parametrize(
@@ -194,3 +202,82 @@ def test_openapi_documents_query_validation_errors_and_graph_shape():
     assert models["NodeResponse"]["additionalProperties"] is True
     assert "from" in models["EdgeResponse"]["properties"]
     assert "source" not in models["EdgeResponse"]["properties"]
+
+
+def test_real_facade_runs_http_filters_and_serializes_exact_edges(tmp_path):
+    data = {
+        "nodes": [
+            {"name": "s", "publicExposed": True},
+            {"name": "vulnerable", "vulnerabilities": [{"severity": "high"}]},
+            {"name": "clean", "vulnerabilities": []},
+            {"name": "db", "kind": "sql", "metadata": {"engine": "postgres"}},
+            {"name": "queue", "kind": "sqs"},
+        ],
+        "edges": [
+            {"from": "s", "to": ["vulnerable", "clean", "queue"]},
+            {"from": "vulnerable", "to": ["db"], "metadata": {"port": 5432}},
+            {"from": "clean", "to": ["db"]},
+        ],
+    }
+    path = tmp_path / "graph.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    repository = GraphRepository(GraphLoader(), {"example": path})
+    facade = GraphQueryFacade(repository, QueryEngine())
+    body = {
+        "graph_name": "example",
+        "filters": [
+            {"type": "start", "field": "publicExposed", "value": True},
+            {"type": "sink", "field": "kind", "operator": "in", "value": ["rds", "sql"]},
+            {"type": "contains", "field": "vulnerabilities", "operator": "non_empty"},
+        ],
+    }
+
+    with TestClient(create_app(facade)) as client:
+        response = client.post("/graphs/query", json=body)
+        assert response.status_code == 200
+        assert response.json() == {
+            "nodes": [data["nodes"][0], data["nodes"][1], data["nodes"][3]],
+            "edges": [
+                {"from": "s", "to": ["vulnerable"]},
+                {"from": "vulnerable", "to": ["db"], "metadata": {"port": 5432}},
+            ],
+        }
+
+        queue_response = client.post("/graphs/query", json={
+            "graph_name": "example",
+            "filters": [body["filters"][0], {"type": "sink", "field": "kind", "value": "sqs"}],
+        })
+        assert queue_response.status_code == 200
+        assert queue_response.json() == {
+            "nodes": [data["nodes"][0], data["nodes"][4]],
+            "edges": [{"from": "s", "to": ["queue"]}],
+        }
+
+        full_response = client.post("/graphs/query", json={"graph_name": "example"})
+        assert full_response.status_code == 200
+        assert full_response.json()["nodes"] == data["nodes"]
+        assert len(full_response.json()["edges"]) == 5
+        missing = client.post("/graphs/query", json={"graph_name": "missing"})
+        assert missing.status_code == 404
+
+    assert len(repository.get("example").nodes) == 5
+    assert len(repository.get("example").edges) == 5
+
+
+def test_default_server_app_executes_queries_on_the_supplied_dataset():
+    with TestClient(app) as client:
+        response = client.post("/graphs/query", json={"graph_name": "train-ticket-be"})
+        assert response.status_code == 200
+        assert len(response.json()["nodes"]) == 47
+        assert len(response.json()["edges"]) == 98
+
+        combined = client.post("/graphs/query", json={
+            "graph_name": "train-ticket-be",
+            "filters": [
+                {"type": "start", "field": "publicExposed", "value": True},
+                {"type": "sink", "field": "kind", "operator": "in", "value": ["rds", "sql"]},
+                {"type": "contains", "field": "vulnerabilities", "operator": "non_empty"},
+            ],
+        })
+        assert combined.status_code == 200
+        assert combined.json() == {"nodes": [], "edges": []}

@@ -1,11 +1,10 @@
 # Backslash backend
 
-Python 3.13 project managed with uv. The API stage provides request validation,
-response schemas, and `POST /graphs/query`. Domain graph and filter models, query
-planning and execution, a JSON graph loader, and an in-memory graph repository
-are available. The application facade and API predicate conversion are pending.
-Until a facade is connected, valid queries return
-`503 Service Unavailable`.
+Python 3.13 project managed with uv. `POST /graphs/query` validates filters,
+queries a cached directed graph, and returns the nodes and edges participating
+in matching walks. The application facade returns a domain `Graph`; the API
+converts it into a `GraphResponse`. The default server registers the supplied
+dataset as `train-ticket-be` and loads it on its first query.
 
 ## Run
 
@@ -13,6 +12,10 @@ Until a facade is connected, valid queries return
 uv sync --locked
 uv run backslash-backend
 ```
+
+Run these commands from the repository checkout. The default dataset path is
+resolved relative to the application source, independently of the server's
+working directory.
 
 Open http://127.0.0.1:8000/docs for interactive API documentation. The OpenAPI
 schema is available at `/openapi.json`. For automatic reload during development:
@@ -45,16 +48,23 @@ set of node properties. Unknown request keys are rejected to catch typos.
 | --- | --- |
 | `eq` (default) | Required; any JSON value, including explicit `null` |
 | `in` | Required JSON array; an empty array is valid and matches nothing |
-| `non_empty` | Omit `value`, including `null`; tests for a nonempty collection |
+| `non_empty` | Omit `value`, including `null`; tests for a nonempty JSON array |
+
+Fields are literal top-level property names. Missing fields never match, even
+for `eq: null` or `in: [null]`; an explicitly present `null` can match. Equality
+compares nested JSON values, keeping booleans distinct from numbers (`true` does
+not equal `1`), while numeric `1` and `1.0` compare equally. `in` compares the
+whole property value with each supplied option. `non_empty` accepts arrays such
+as vulnerability lists; strings, objects, booleans, and numbers do not match.
 
 `filters` defaults to an empty list. Categories are `start`, `sink`, and
 `contains`. Filters must combine using AND on the same walk. Query planning
 combines endpoint predicates; the requested predicates define which kinds or
 other properties qualify as endpoints. The `rds`/`sql` condition above is an
 example, and additional kinds can be supplied in its `value` array. The query
-engine enforces all CONTAINS conditions along the same walk. API predicate
-conversion is pending and must treat missing properties as nonmatches. For
-vulnerabilities, `non_empty` means a nonempty vulnerability list.
+engine enforces all CONTAINS conditions along the same walk. A small operator
+registry converts validated requests into node predicates without evaluating
+user-supplied code.
 
 A successful response has this shape (illustrative data):
 
@@ -65,7 +75,8 @@ A successful response has this shape (illustrative data):
 }
 ```
 
-Node and edge metadata is preserved. Edge targets are always arrays. An empty
+Node and edge metadata is preserved. Each directed edge has its own record with
+a one-element target array, so edges with different metadata stay distinct. An empty
 result is `200 OK` with `{"nodes": [], "edges": []}`. Invalid requests return
 `422`, an unregistered graph reported by the facade returns `404`, and a missing
 facade returns `503`. Request validation also works before a facade is configured.
@@ -130,8 +141,9 @@ should inspect nodes without modifying them. `matches` evaluates the predicate
 for the given node and propagates any error it raises.
 
 The category describes where the condition applies along a route. The resolver
-uses it to build the query plan, which the engine executes. Translating API
-requests into predicates remains part of the future application stage.
+uses it to build the query plan, which the engine executes. The API's
+`to_domain_filter(request)` helper translates each validated `FilterRequest`
+into one of these domain filters.
 
 ## Filter resolver and query plan
 
@@ -162,8 +174,8 @@ Each CONTAINS filter receives one bit in input order,
 including filters matching no nodes. With no CONTAINS filters, all masks are zero.
 
 Every call creates new sets and a new mask dictionary. These belong to the query
-plan and do not modify the cached graph or node properties. The future facade
-will pass the graph and plan to the query engine for traversal.
+plan and do not modify the cached graph or node properties. The facade passes
+the graph and plan to the query engine for traversal.
 
 ## State graph
 
@@ -308,22 +320,45 @@ file paths. Invalid names raise `ValueError`. Unknown valid names raise the shar
 `backslash_backend.domain.errors.GraphNotFoundError`, which the API maps to `404`.
 File parsing belongs to `GraphLoader`.
 
-The future facade will receive this repository and only call
-`repository.get(graph_name)`. Application startup constructs and connects the
+The facade receives this repository and calls
+`repository.get(graph_name)`. Application setup constructs and connects the
 loader, repository, and facade.
 
-## Connect the application stage
+## Facade and API conversion
 
-`backslash_backend.main.create_app(query_facade=...)` accepts an object with an
-`execute(graph_name, filters)` method matching the protocol in
-`api/dependencies.py`. It receives validated `FilterRequest` objects and returns
-a `GraphResponse`. The application adapter should convert these API models to
-domain filters and convert the resulting domain graph back to the response.
-Raise `GraphNotFoundError` for an unregistered graph. The API does not interpret
-graph names as paths or perform traversal.
+`GraphQueryFacade` receives a repository and a query engine. Its
+`execute(graph_name, filters) -> Graph` method accepts domain `Filter` objects,
+retrieves the original graph, creates a fresh `FilterResolver` and query plan,
+and returns the engine's resulting domain graph. It has no dependency on
+FastAPI, Pydantic, or API request/response schemas.
 
-The facade is attached to each app instance, so tests and future application
-wiring can supply their own implementation without changing the HTTP route.
+```python
+from backslash_backend.services import GraphQueryFacade, QueryEngine
+
+facade = GraphQueryFacade(repository=repository, engine=QueryEngine())
+result = facade.execute("train-ticket-be", [])  # Domain Graph: unfiltered query.
+```
+
+The HTTP route owns conversion in both directions:
+
+```python
+filters = [to_domain_filter(item) for item in query.filters]
+graph = facade.execute(query.graph_name, filters)
+return GraphResponse.from_graph(graph)
+```
+
+`GraphResponse.from_graph` preserves node properties, directed edge endpoints,
+and edge metadata. Response metadata is copied so modifying a response object
+cannot modify the cached graph. Internal state graphs and masks are never
+included in the response. The route maps `GraphNotFoundError` to `404`;
+unexpected execution errors remain server errors.
+
+`backslash_backend.main.create_app(query_facade=...)` accepts a service matching
+the `QueryFacade` protocol in `api/dependencies.py`. Each app keeps its own facade,
+allowing custom repositories and test doubles. Calling `create_app()` without a
+facade intentionally produces an unconfigured app that returns `503` for valid
+queries. The exported `main.app`, used by both server commands above, is already
+configured with `GraphLoader`, `GraphRepository`, and the real `GraphQueryFacade`.
 
 ## Tests
 
@@ -332,9 +367,16 @@ uv run --locked python -m pytest
 ```
 
 API tests use a fake facade to exercise delegation, validation, HTTP errors,
-metadata serialization, and OpenAPI documentation. Query engine behavior is
-tested separately from HTTP. The HTTP tests use
+metadata serialization, and OpenAPI documentation. Integration tests exercise the
+real facade and repository through HTTP, including positive synthetic queries
+and the default server's supplied dataset. Query engine behavior is also tested
+separately from HTTP. The HTTP tests use
 [FastAPI's TestClient](https://fastapi.tiangolo.com/tutorial/testing/).
+
+Facade tests cover orchestration, domain return values, error propagation,
+cached graph reuse, and independence between queries. API conversion tests cover
+operator semantics, missing fields versus null, boolean/number distinctions,
+nonempty arrays, metadata preservation, and response isolation from cached data.
 
 Graph model tests cover direction, cycles, isolated vertices, metadata
 preservation, duplicate handling, invalid references, and exact subgraph selection.

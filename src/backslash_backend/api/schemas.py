@@ -1,9 +1,11 @@
 """Public JSON contract for graph queries."""
 
+from copy import deepcopy
 from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints, model_validator
 
+from backslash_backend.domain import Graph
 
 NonEmptyString = Annotated[
     str, StringConstraints(strict=True, min_length=1, pattern=r"\S")
@@ -18,7 +20,9 @@ class FilterRequest(BaseModel):
 
     type: Literal["start", "sink", "contains"]
     field: NonEmptyString
-    operator: Literal["eq", "in", "non_empty"] = "eq"
+    operator: Literal["eq", "in", "non_empty"] = Field(
+        default="eq", description="eq compares values, in checks membership, non_empty requires a nonempty array."
+    )
     value: JsonValue = Field(
         default=None,
         description="Required for eq and in; omit for non_empty. in requires an array.",
@@ -65,6 +69,21 @@ class GraphResponse(BaseModel):
 
     nodes: list[NodeResponse]
     edges: list[EdgeResponse]
+
+    @classmethod
+    def from_graph(cls, graph: Graph) -> Self:
+        """Serialize original properties and one target per directed edge."""
+        return cls(
+            nodes=[NodeResponse.model_validate(deepcopy(node.properties)) for node in graph.get_nodes()],
+            edges=[
+                EdgeResponse.model_validate({
+                    **deepcopy(edge.properties),
+                    "from": edge.source,
+                    "to": [edge.target],
+                })
+                for edge in graph.edges
+            ],
+        )
 
 
 class ErrorResponse(BaseModel):
