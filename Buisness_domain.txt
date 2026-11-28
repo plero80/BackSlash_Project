@@ -1,0 +1,191 @@
+
+
+
+
+Main Mission:
+
+Input: a json file describing microservices and the dependecies between them.
+Output: A json representation of path depending on the queries.
+
+
+Note:
+    -!!!! To think on some features to add even if it's not specified.
+    -!!!! Different nodes contain different fields. In other words, they are dynamic.
+
+
+Key insites:
+    - Should we creates nodes with dynamic fields and what are the pros and cons ?
+    - Should we allowed to be more specific and filter type of vulnerabilitie ?
+
+
+Design decisitions:
+    1.) How to return the graph representation to easly render on it.
+    2.) The different layers we will use.
+    3.) The graph Design.
+    4.) The way to interact with the software to filter outcomes.
+        - Need to validate that the filter request is supported.
+    5.) How the RestAPI will accepct requests.
+
+
+----------------------------------------------------------------------
+
+Questions:
+
+Questions to ask or assumptions:
+    - Assume that we get a graph which is valid for our system or we need to check it ? 
+    - Do I need to add an option, when sending a query, a client can ask which graph he wants or everyone knows that it's specific for this software ? 
+    - How would a "query" look like in the system ? 
+    - Where the "filters" be specified ? 
+    - Which "sub graph" representation we consider reasonable ?
+        - What do we consider as a route ? An end-to-end dataflow, from the http request and back ?
+    - If a node doesn't contain the vulnerabilitie field, it means that it's safe from vulnerabilities usage ? 
+    - Does the typed nodes have a specific strucutre and do I need to check it ? 
+    - Do I have to return a graph structure or a forest is valid ? 
+    - 
+
+----------------------------------------------------------------------
+
+Layers:
+    - API: 
+        - gets http and returns http responses.
+        - Are there any system design decisions here ? 
+    - Orchestrator:
+        - Recieves an input and "understands" it, and returns a graph.
+
+
+Buisness requirements:
+    - Routes that start in a public service ("publicExposed": true ) 
+    - Routes that end in Sink (rds/sql).
+    - Routes that have a vulnerability in one of the nodes
+
+
+Main Feature:
+    - Given a "query", when it "contains" valid filters, then we return a "sub graphs" representation.
+
+
+Abstract flow:
+    - endpoint: queries with filters.
+    - orchestrator_service
+        - Uses all the other services.
+        - Retruns the graph.
+    - main_service: 
+        - Creates StrategyObjects for each filter
+        - Runs each StrategyObject with a function named run_strategy, which returns a dictionary of nodes and edges.
+        - appends each dictionary to a list.
+        - returns the list.
+    - intersact_service:
+        - Gets a list of graphs.
+        - Outputs a single filtered graph.
+
+Notes:
+    - intersact_service:
+        - Maybe one graph contains invalid graph from a different strategy. 
+            - We need to eliminate it.
+
+----------------------------------------------------------------------
+main_service:
+    - Strategy flow: 
+        - Strategy is for changin the algorithm it self.
+        - But we want to run different functions where each one travels like he wants. 
+        - For example for the starting in public we want:
+            - To start from those nodes and add them to the dictionary.
+        
+        - Notice:
+            - In every strategy we:
+                - Abstractly Choose starting nodes.
+                - Abstractly Starting to travers from them and using the provided edges to move.
+                - Abstractly Add nodes and edges from each node.
+    - Note:
+        - We notice that we got an Abstract template of the algorithm. 
+          Hence, we can insert a strategy object that implements:
+            - get_starts
+            - traverse
+            - add
+        - And return the graph dictionary.
+
+----------------------------------------------------------------------
+
+intersact_service:
+    Problem:
+        - How to intersact between different graphs ?
+
+    Idea:
+        - Try to travel all the graphs in the same time. 
+          if there is a graph that doesn't contain the edge that we want to use, 
+          we remove the neigbor and edge and skip it. 
+          Otherwise, we add it to the dictionary.
+        - In the end we get the intersaction of the graphs, and contain all the needed graphs.
+
+----------------------------------------------------------------------
+
+Solution:
+    Logic components:
+        - We have a json representation of a software.
+        - We have "Nodes" with logic attribiutes which are: 
+            - name
+            - "kind": "",
+            - "language": "",
+            - "path": "train-ticket/ts-gateway-service",
+            - "publicExposed": true 
+            - "vulnerabilities"
+                - !!Note: that there are nodes that doesn't contain this field !!!!
+                - "file": "train-ticket/ts-order-service/src/main/java/order/service/OrderServiceImpl.java",
+                - "severity": "high",
+                - "message": "File open from tainted variable\n",
+                - "metadata": {
+                    "cwe": "CWE-22: Improper Limitation of a Pathname to a Restricted Directory ('Path Traversal')"
+                  }
+
+    Logic questions:
+        - 
+
+Logic situations:
+    - We have a graph.
+    - When I want to travel the graph, I use it.
+    - Because I travel the nodes, I can save them. And I can save the edges.
+    - Question:
+        - How do I intersact the two outcomes ? 
+    - Answer:
+        - I can add nodes and edges and check if they are already there.
+
+
+Main problem:
+    - We want to return a graph structure which was filtered.
+    - In other words, we want to find out which nodes we want to remove.
+    - We have 3 filter options. 
+        - Paths that start from public node.
+        - Paths that end in rds/sql.
+        - Paths that contain vulnerabilitie node.
+
+
+
+----------------------------------------------------------------------
+
+
+Problem: 
+    - If for a path, all the filters are considered implemented. 
+
+Same problem:
+    - For a node, we can say that it's inside some valid path. 
+
+Same problem:
+    - We can take the node, and each one of the nodes from the sets and find a path between them. 
+
+Same problem:
+    - Is there any hamiltion path that contains all the nodes. 
+
+Naive:
+    - 
+
+----------------------------------------------------------------------
+
+Abstractly describing flow:
+    - We get a json response.
+    - There we will see the name of the graph and the filters.
+    - We create the graph
+    - We sign all the relevent nodes with bit representation.
+    - We find and seperate all the filter type nodes to start, sink, contains.
+    - We start dfs walk from the start, and updating the bitmask and the visits. 
+    - We save reversed graph and start to walk from nodes that have full bitmask. 
+    - We save the nodes and the edges and the reverse again. 
+    - We return the graph back. 
