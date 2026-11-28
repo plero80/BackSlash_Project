@@ -2,8 +2,9 @@
 
 Python 3.13 project managed with uv. The API stage provides request validation,
 response schemas, and `POST /graphs/query`. Domain graph and filter models, query
-planning, a JSON graph loader, and an in-memory graph repository are available.
-Route traversal and the application facade are pending. Until a facade is connected, valid queries return
+planning and execution, a JSON graph loader, and an in-memory graph repository
+are available. The application facade and API predicate conversion are pending.
+Until a facade is connected, valid queries return
 `503 Service Unavailable`.
 
 ## Run
@@ -50,8 +51,8 @@ set of node properties. Unknown request keys are rejected to catch typos.
 `contains`. Filters must combine using AND on the same walk. Query planning
 combines endpoint predicates; the requested predicates define which kinds or
 other properties qualify as endpoints. The `rds`/`sql` condition above is an
-example, and additional kinds can be supplied in its `value` array. The future
-engine will enforce all CONTAINS conditions along the walk. API predicate
+example, and additional kinds can be supplied in its `value` array. The query
+engine enforces all CONTAINS conditions along the same walk. API predicate
 conversion is pending and must treat missing properties as nonmatches. For
 vulnerabilities, `non_empty` means a nonempty vulnerability list.
 
@@ -129,8 +130,8 @@ should inspect nodes without modifying them. `matches` evaluates the predicate
 for the given node and propagates any error it raises.
 
 The category describes where the condition applies along a route. The resolver
-uses it to build the query plan. Translating API requests into predicates and
-executing walks remain part of the future application stage.
+uses it to build the query plan, which the engine executes. Translating API
+requests into predicates remains part of the future application stage.
 
 ## Filter resolver and query plan
 
@@ -166,7 +167,7 @@ will pass the graph and plan to the query engine for traversal.
 
 ## State graph
 
-`backslash_backend.domain` exports `State` and `StateGraph` for the future query
+`backslash_backend.domain` exports `State` and `StateGraph` for the query
 engine. A `State` is `(node_id, accumulated_mask)`: the mask records CONTAINS
 conditions satisfied along the walk so far. For example, `("service-a", 0)` and
 `("service-a", 1)` are different states even though they refer to the same node.
@@ -175,7 +176,7 @@ Each query creates its own `StateGraph` with three initially empty collections:
 
 - `visited`: states already discovered by forward traversal.
 - `reverse_adj`: each destination state mapped to its predecessor states.
-- `accepting`: states the engine has checked against the endpoint set and full mask.
+- `accepting`: states whose node is an eligible end and whose mask is the full mask.
 
 `add_transition(source, target)` stores the forward transition as
 `reverse_adj[target].add(source)`. It retains every predecessor, even if the
@@ -184,8 +185,57 @@ visited and accepting membership to the engine. Isolated accepting states are
 valid even when they have no reverse transitions.
 
 The container does not perform DFS, evaluate filters, or modify the original
-graph. Reverse traversal will use its predecessor mapping to recover the
+graph. Reverse traversal uses its predecessor mapping to recover the
 original nodes and directed edges participating in valid walks.
+
+## Query engine
+
+`QueryEngine.execute(graph, plan)` accepts a plan resolved against the same graph:
+
+```python
+from backslash_backend.services import FilterResolver, QueryEngine
+
+plan = FilterResolver(filters, graph).resolve()
+result = QueryEngine().execute(graph, plan)
+```
+
+Execution has three steps:
+
+1. `forward_dfs(graph, plan)` creates a fresh `StateGraph`. An iterative stack
+   starts with `(start_id, node_masks[start_id])` for every eligible start. Each
+   transition ORs the neighbor's own mask into the accumulated mask. Visited
+   checks use both the node ID and mask, keeping different filter histories
+   separate. Every transition is recorded, even into an already visited state.
+2. `reverse_dfs(state_graph)` starts from states whose node is an eligible end
+   and whose mask equals `full_mask`. It follows state predecessors using a
+   second iterative stack and collects original node IDs and directed edges.
+3. `graph.create_subgraph(node_ids, edges)` builds the exact result using the
+   original node and edge objects, preserving their metadata and order.
+
+Reaching an accepting state does not stop forward traversal. Its outgoing edges
+can still lead to valid walks, including walks through cycles. All state is
+local to the call; execution does not modify the graph or query plan.
+
+The application permits repeated vertices and edges: routes are directed walks.
+Zero-edge walks are valid when their single vertex satisfies every constraint.
+With no filters, the result contains the entire graph, including isolated nodes.
+An empty start/end intersection, an unmatched CONTAINS filter, or an unreachable
+accepting state produces an empty graph. These are application design assumptions,
+not interviewer-confirmed requirements.
+
+The result is the union of all original nodes and edges belonging to at least
+one valid walk. Each edge must qualify independently; selecting both endpoints
+does not automatically select the edge. Recombining returned edges may produce
+additional walks that do not satisfy the query. This is a visualization-oriented
+union, rather than an encoding of only valid walks.
+
+For `n` nodes, `m` edges, and `k` CONTAINS filters, worst-case traversal time and
+space are `O((n + m) * 2**k)`, assuming constant-time mask and hash operations.
+Only reachable states and transitions are stored; walks are never enumerated.
+Python masks support more than 64 filters, with additional bit-operation costs
+for large integers. The number of possible states remains exponential in `k`.
+Filter resolution additionally requires up to `O(n * f)` predicate evaluations
+for `f` filters.
 
 ## Graph loader
 
@@ -219,6 +269,11 @@ file errors such as `FileNotFoundError` propagate to the caller.
 46 declared nodes and 98 unique directed edges. Loading produces 47 nodes after
 adding the undeclared `assurance-service`. The scalar target on
 `consign-service` is normalized to one edge. Source data is never rewritten.
+
+Neither public service (`frontend` or `gateway-service`) can reach the database
+sink (`prod-postgresdb`) in the supplied directed graph. The combined public
+start, database sink, and vulnerable-node query therefore returns an empty
+graph. Synthetic graphs test positive results without changing the dataset.
 
 ## Graph repository
 
@@ -277,8 +332,8 @@ uv run --locked python -m pytest
 ```
 
 API tests use a fake facade to exercise delegation, validation, HTTP errors,
-metadata serialization, and OpenAPI documentation. They do not claim to test
-graph algorithms, which have not been implemented. The HTTP tests use
+metadata serialization, and OpenAPI documentation. Query engine behavior is
+tested separately from HTTP. The HTTP tests use
 [FastAPI's TestClient](https://fastapi.tiangolo.com/tutorial/testing/).
 
 Graph model tests cover direction, cycles, isolated vertices, metadata
@@ -292,6 +347,12 @@ CONTAINS masks, empty graphs, and isolation between query plans.
 
 State graph tests cover distinct masks on the same node, converging transitions,
 cycles, self-loops, isolated accepting states, and isolation between queries.
+
+Query engine tests cover distinct branch histories, multiple CONTAINS filters,
+endpoint intersections and defaults, cycles requiring a new mask, converging
+predecessors, nonterminal endpoints, exact edge selection, zero-edge walks,
+metadata preservation, query isolation, long chains, large masks, and the
+combined assignment query on the supplied dataset.
 
 Repository tests cover loading on demand, repeated and concurrent lookups,
 independent caches, configuration isolation, name validation, and failed-load retries.
