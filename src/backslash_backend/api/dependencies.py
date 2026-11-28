@@ -5,10 +5,7 @@ from typing import Protocol
 from fastapi import Request
 
 from backslash_backend.api.schemas import FilterRequest, GraphResponse
-
-
-class GraphNotFoundError(LookupError):
-    """The requested graph is not registered in the repository."""
+from backslash_backend.domain.errors import GraphNotFoundError as GraphNotFoundError
 
 
 class GraphQueryFacade(Protocol):
