@@ -8,6 +8,18 @@ class QueryEngine:
 
     def execute(self, graph: Graph, plan: QueryPlan) -> Graph:
         """Return the exact subgraph for a plan resolved against this graph."""
+        if not plan.start_nodes or not plan.end_nodes:
+            return Graph()
+
+        if plan.full_mask:
+            available_mask = 0
+            for node_mask in plan.node_masks.values():
+                available_mask |= node_mask
+            # Global matches are necessary, but only traversal can prove they
+            # occur on the same walk.
+            if available_mask & plan.full_mask != plan.full_mask:
+                return Graph()
+
         state_graph = self.forward_dfs(graph, plan)
         node_ids, edges = self.reverse_dfs(state_graph)
         return graph.create_subgraph(node_ids, edges)

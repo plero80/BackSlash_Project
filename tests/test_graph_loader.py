@@ -146,6 +146,22 @@ def test_conflicting_duplicate_metadata_is_rejected(write_graph, data):
         GraphLoader().create(write_graph(data))
 
 
+@pytest.mark.parametrize("record_type", ["node", "edge"])
+@pytest.mark.parametrize("values", [(True, 1), (1, True)])
+def test_boolean_number_duplicate_conflicts_are_rejected_in_either_order(write_graph, record_type, values):
+    data = {"nodes": [{"name": "a"}, {"name": "b"}], "edges": []}
+    if record_type == "node":
+        data["nodes"] = [{"name": "a", "publicExposed": value} for value in values]
+    else:
+        data["edges"] = [
+            {"from": "a", "to": "b", "metadata": {"enabled": value}}
+            for value in values
+        ]
+
+    with pytest.raises(ValueError, match=f"Conflicting properties for {record_type}"):
+        GraphLoader().create(write_graph(data))
+
+
 @pytest.mark.parametrize("text", ["", "{broken", '{"nodes": [], "edges": [],}'])
 def test_malformed_json_is_rejected(tmp_path, text):
     path = tmp_path / "invalid.json"

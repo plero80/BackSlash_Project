@@ -3,8 +3,9 @@
 from copy import deepcopy
 from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints, field_validator, model_validator
 
+from backslash_backend.api.filter_operators import OPERATORS
 from backslash_backend.domain import Graph
 
 NonEmptyString = Annotated[
@@ -15,29 +16,39 @@ GraphName = Annotated[
 ]
 
 
+def _describe_operators(schema: dict[str, object]) -> None:
+    schema["enum"] = list(OPERATORS)
+    schema["description"] = " ".join(
+        f"{name}: {definition['description']}" for name, definition in OPERATORS.items()
+    )
+
+
 class FilterRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     type: Literal["start", "sink", "contains"]
     field: NonEmptyString
-    operator: Literal["eq", "in", "non_empty"] = Field(
-        default="eq", description="eq compares values, in checks membership, non_empty requires a nonempty array."
+    operator: str = Field(
+        default="eq", validate_default=True, json_schema_extra=_describe_operators,
     )
     value: JsonValue = Field(
         default=None,
-        description="Required for eq and in; omit for non_empty. in requires an array.",
+        description="Must satisfy the selected operator's value rules; see the operator descriptions.",
     )
+
+    @field_validator("operator")
+    @classmethod
+    def validate_operator(cls, operator: str) -> str:
+        if operator not in OPERATORS:
+            raise ValueError(f"Unsupported filter operator: {operator!r}")
+        return operator
 
     @model_validator(mode="after")
     def validate_operator_value(self) -> Self:
-        supplied = "value" in self.model_fields_set
-        if self.operator == "non_empty":
-            if supplied:
-                raise ValueError("non_empty does not accept a value")
-        elif not supplied:
-            raise ValueError(f"{self.operator} requires a value")
-        elif self.operator == "in" and not isinstance(self.value, list):
-            raise ValueError("in requires an array value")
+        try:
+            OPERATORS[self.operator]["validate_value"](self.value, "value" in self.model_fields_set)
+        except ValueError as exc:
+            raise ValueError(f"{self.operator} {exc}") from exc
         return self
 
 

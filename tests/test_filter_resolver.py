@@ -107,7 +107,7 @@ def test_start_set_intersects_all_start_filters_and_ignores_other_categories():
         Filter(FilterType.SINK, unrelated_predicate),
     ]
 
-    assert FilterResolver(filters, graph).build_start_set() == {"public-java"}
+    assert FilterResolver(filters, graph).build_set(FilterType.START) == {"public-java"}
 
 
 @pytest.mark.parametrize("allowed_kinds,expected", [
@@ -138,7 +138,7 @@ def test_sink_set_uses_requested_kinds_and_intersects_predicates(allowed_kinds, 
         Filter(FilterType.CONTAINS, unrelated_predicate),
     ]
 
-    assert FilterResolver(filters, graph).build_sink_set() == expected
+    assert FilterResolver(filters, graph).build_set(FilterType.SINK) == expected
     assert graph.get_neighbors("prod-rds") == {"leaf-service"}
     assert graph.get_neighbors("prod-queue") == {"leaf-service"}
 
@@ -159,35 +159,29 @@ def test_unrestricted_sink_predicate_allows_every_node():
     assert FilterResolver(filters, graph).resolve().end_nodes == {"service", "db", "placeholder"}
 
 
-@pytest.mark.parametrize("method", ["build_start_set", "build_sink_set"])
+@pytest.mark.parametrize("category", [FilterType.START, FilterType.SINK])
 @pytest.mark.parametrize("filters", [[], [Filter(FilterType.CONTAINS, unrelated_predicate)]])
-def test_absent_endpoint_category_allows_every_node_including_isolated_nodes(method, filters):
+def test_absent_endpoint_category_allows_every_node_including_isolated_nodes(category, filters):
     graph = Graph([Node("service", {"kind": "service"}), Node("database", {"kind": "rds"}), Node("isolated")])
     resolver = FilterResolver(filters, graph)
-    assert getattr(resolver, method)() == {"service", "database", "isolated"}
+    assert resolver.build_set(category) == {"service", "database", "isolated"}
 
 
-@pytest.mark.parametrize("category,method", [
-    (FilterType.START, "build_start_set"),
-    (FilterType.SINK, "build_sink_set"),
-])
-def test_contradictory_endpoint_filters_return_empty_set_without_default_fallback(category, method):
+@pytest.mark.parametrize("category", [FilterType.START, FilterType.SINK])
+def test_contradictory_endpoint_filters_return_empty_set_without_default_fallback(category):
     graph = Graph([Node("a", {"kind": "rds"}), Node("b", {"kind": "sql"})])
     filters = [
         Filter(category, lambda node: node.id == "a"),
         Filter(category, lambda node: node.id == "b"),
     ]
-    assert getattr(FilterResolver(filters, graph), method)() == set()
+    assert FilterResolver(filters, graph).build_set(category) == set()
 
 
-@pytest.mark.parametrize("category,method", [
-    (FilterType.START, "build_start_set"),
-    (FilterType.SINK, "build_sink_set"),
-])
-def test_endpoint_filter_without_any_matches_returns_empty_set(category, method):
+@pytest.mark.parametrize("category", [FilterType.START, FilterType.SINK])
+def test_endpoint_filter_without_any_matches_returns_empty_set(category):
     graph = Graph([Node("db", {"kind": "rds"})])
     resolver = FilterResolver([Filter(category, lambda node: node.id == "missing")], graph)
-    assert getattr(resolver, method)() == set()
+    assert resolver.build_set(category) == set()
 
 
 def test_resolve_combines_endpoint_sets_and_contains_masks_into_query_plan():

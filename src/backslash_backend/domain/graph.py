@@ -6,6 +6,7 @@ from collections.abc import Iterable, Mapping
 from types import MappingProxyType
 
 from backslash_backend.domain.edge import Edge
+from backslash_backend.domain.json_values import json_equal
 from backslash_backend.domain.node import Node, NodeId
 
 
@@ -22,7 +23,7 @@ class Graph:
         nodes_by_id: dict[NodeId, Node] = {}
         for node in nodes:
             existing = nodes_by_id.get(node.id)
-            if existing is not None and existing != node:
+            if existing is not None and not json_equal(existing.properties, node.properties):
                 raise ValueError(f"Conflicting properties for node {node.id!r}")
             nodes_by_id.setdefault(node.id, node)
 
@@ -35,7 +36,7 @@ class Graph:
                 )
             existing_edge = edges_by_endpoints.get(edge)
             if existing_edge is not None:
-                if existing_edge.properties != edge.properties:
+                if not json_equal(existing_edge.properties, edge.properties):
                     raise ValueError(
                         f"Conflicting properties for edge {edge.source!r} -> {edge.target!r}"
                     )

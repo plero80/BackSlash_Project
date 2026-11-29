@@ -152,6 +152,53 @@ def test_conflicting_duplicate_edge_metadata_is_rejected():
         )
 
 
+@pytest.mark.parametrize("first,second", [
+    (True, 1),
+    (False, 0),
+    (True, 1.0),
+    (False, 0.0),
+    ([True], [1]),
+    ({"nested": [{"enabled": False}]}, {"nested": [{"enabled": 0}]}),
+])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_duplicate_metadata_distinguishes_booleans_from_numbers(first, second, reverse):
+    if reverse:
+        first, second = second, first
+
+    with pytest.raises(ValueError, match="Conflicting properties for node"):
+        Graph([Node("a", {"value": first}), Node("a", {"value": second})])
+
+    with pytest.raises(ValueError, match="Conflicting properties for edge"):
+        Graph(
+            [Node("a"), Node("b")],
+            [Edge("a", "b", {"value": first}), Edge("a", "b", {"value": second})],
+        )
+
+
+@pytest.mark.parametrize("first,second", [
+    (True, True),
+    (False, False),
+    (1, 1.0),
+    (0, 0.0),
+    (
+        {"enabled": True, "nested": [None, {"weight": 1}]},
+        {"nested": [None, {"weight": 1.0}], "enabled": True},
+    ),
+])
+def test_equivalent_json_duplicates_still_keep_original_objects(first, second):
+    node = Node("a", {"value": first})
+    edge = Edge("a", "b", {"value": first})
+    graph = Graph(
+        [node, Node("b"), Node("a", {"value": second})],
+        [edge, Edge("a", "b", {"value": second})],
+    )
+
+    assert list(graph.nodes) == ["a", "b"]
+    assert graph.get_node("a") is node
+    assert len(graph.edges) == 1
+    assert graph.edges[0] is edge
+
+
 @pytest.mark.parametrize("edge", [Edge("missing", "a"), Edge("a", "missing")])
 def test_edges_cannot_reference_undeclared_nodes(edge):
     with pytest.raises(ValueError, match="undeclared node"):

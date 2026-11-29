@@ -192,6 +192,26 @@ def test_impossible_queries_return_empty_graph_without_falling_back_to_defaults(
     assert_result(QueryEngine().execute(graph, resolve(graph, **constraints)), set(), set())
 
 
+@pytest.mark.parametrize("constraints", [
+    {"starts": set()},
+    {"ends": set()},
+    {"contains": [{"missing"}]},
+    {"contains": [{"s"}, {"missing"}]},
+    {"contains": [{"s"}] * 69 + [{"missing"}]},
+], ids=["no-start", "no-end", "no-contains-match", "partial-mask", "missing-high-bit"])
+def test_known_empty_queries_skip_forward_traversal(monkeypatch, constraints):
+    graph = make_graph(["s", "t"], [("s", "t"), ("t", "s")])
+    plan = resolve(graph, **constraints)
+    engine = QueryEngine()
+
+    def unexpected_traversal(*args):
+        pytest.fail("A query known to be empty must not build the state graph")
+
+    monkeypatch.setattr(engine, "forward_dfs", unexpected_traversal)
+
+    assert_result(engine.execute(graph, plan), set(), set())
+
+
 def test_empty_graph_returns_empty_result():
     graph = Graph()
 

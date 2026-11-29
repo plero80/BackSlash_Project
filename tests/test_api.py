@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from backslash_backend.api.dependencies import GraphNotFoundError
+from backslash_backend.api.filter_operators import OPERATORS
 from backslash_backend.domain import Edge, Filter, FilterType, Graph, Node
 from backslash_backend.infrastructure import GraphLoader, GraphRepository
 from backslash_backend.main import app, create_app
@@ -105,6 +106,10 @@ def test_valid_operator_values_are_converted_to_domain_predicates(operator, valu
         {"type": "start", "field": "   ", "value": True},
         {"type": "start", "field": 12, "value": True},
         {"type": "start", "field": "kind", "operator": "eval", "value": "rds"},
+        {"type": "start", "field": "kind", "operator": None, "value": "rds"},
+        {"type": "start", "field": "kind", "operator": 1, "value": "rds"},
+        {"type": "start", "field": "kind", "operator": [], "value": "rds"},
+        {"type": "start", "field": "kind", "operator": {}, "value": "rds"},
         {"type": "start", "field": "kind"},
         {"type": "sink", "field": "kind", "operator": "in"},
         {"type": "sink", "field": "kind", "operator": "in", "value": "rds"},
@@ -198,10 +203,47 @@ def test_openapi_documents_query_validation_errors_and_graph_shape():
     assert operation["requestBody"]["required"] is True
     assert {"200", "404", "422", "503"} <= operation["responses"].keys()
     models = schema["components"]["schemas"]
-    assert models["FilterRequest"]["properties"]["operator"]["default"] == "eq"
+    operator_schema = models["FilterRequest"]["properties"]["operator"]
+    assert operator_schema["default"] == "eq"
+    assert set(operator_schema["enum"]) == set(OPERATORS)
     assert models["NodeResponse"]["additionalProperties"] is True
     assert "from" in models["EdgeResponse"]["properties"]
     assert "source" not in models["EdgeResponse"]["properties"]
+
+
+@pytest.mark.parametrize("base_operator,valid_value,invalid_value,actual", [
+    ("eq", {"value": {"nested": [True]}}, {}, {"nested": [True]}),
+    ("in", {"value": ["rds", "sql"]}, {"value": "rds"}, "rds"),
+    ("non_empty", {}, {"value": None}, [{"severity": "high"}]),
+])
+def test_registering_an_operator_updates_validation_mapping_and_documentation(
+    monkeypatch, base_operator, valid_value, invalid_value, actual,
+):
+    # Adding a registry entry must work without changing the schema or mapper.
+    name = "custom_operator"
+    definition = OPERATORS[base_operator]
+    monkeypatch.setitem(OPERATORS, name, definition)
+    facade = FakeFacade()
+    condition = {"type": "contains", "field": "custom", "operator": name}
+
+    with TestClient(create_app(facade)) as client:
+        valid = client.post("/graphs/query", json={
+            "graph_name": "graph_1", "filters": [{**condition, **valid_value}],
+        })
+        invalid = client.post("/graphs/query", json={
+            "graph_name": "graph_1", "filters": [{**condition, **invalid_value}],
+        })
+        schema = client.get("/openapi.json").json()
+
+    assert valid.status_code == 200
+    assert invalid.status_code == 422
+    assert len(facade.calls) == 1
+    node_filter = facade.calls[0][1][0]
+    assert node_filter.matches(Node("candidate", {"custom": actual})) is True
+    assert node_filter.matches(Node("missing")) is False
+    operator_schema = schema["components"]["schemas"]["FilterRequest"]["properties"]["operator"]
+    assert name in operator_schema["enum"]
+    assert f"{name}: {definition['description']}" in operator_schema["description"]
 
 
 def test_real_facade_runs_http_filters_and_serializes_exact_edges(tmp_path):
